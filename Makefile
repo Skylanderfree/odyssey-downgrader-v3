@@ -64,22 +64,17 @@ VERSION_MINOR		:=	0
 VERSION_MICRO		:=	0
 
 APP_TITLE			:=	Odyssey Downgrader
-APP_AUTHOR			:=	Shadow, Skylanderfree
-APP_VERSION			:=	3.0.2
-
-# TODO: remove this after the PoC builds are no longer needed.
-ifneq ($(origin BUILD_TYPE),undefined)
-APP_TITLE			:=	${BUILD_TYPE}
-endif
+APP_AUTHOR			:=	Shadów, Skylanderfree
+APP_VERSION			:=	3.0.3
+BUILD_TYPE			?=	odyssey_downgrade
 
 BUILD_TIMESTAMP		:=	$(strip $(shell date --utc '+%Y-%m-%d %T UTC'))
 
-TARGET				:=	${APP_TITLE}
+TARGET				:=	${BUILD_TYPE}
 BUILD				:=	build
 SOURCES				:=	source source/core source/core/devoptab source/core/devoptab/fatfs source/tasks source/utils source/views
 DATA				:=	data
-ICON				:=	romfs/icon/odyssey_downgrade.jpg
-$(info ICON=$(ICON))
+ICON				:=	romfs/icon/${BUILD_TYPE}.jpg
 INCLUDES			:=	include
 ROMFS       		:=	romfs
 

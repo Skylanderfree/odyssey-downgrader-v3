@@ -174,7 +174,7 @@ bool bfttfInitialize(void)
 
         /* Update flags. */
         ret = g_bfttfInterfaceInit = (count > 0);
-        if (!ret) LOG_MSG_ERROR("No BFTTF fonts retrieved!");
+        if (!ret) LOG_MSG_ERROR("PLEASE RE-DUMP/UPDATE YOUR KEYS AND TRY AGAIN");
     }
 
     romfsFreeContext(&romfs_ctx);

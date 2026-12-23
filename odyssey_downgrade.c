@@ -57,6 +57,8 @@ static PadState g_padState = {0};
 static Mutex g_fileMutex = 0;
 static CondVar g_readCondvar = 0, g_writeCondvar = 0;
 
+typedef struct SlimRomFs SlimRomFs;
+
 typedef struct
 {
     FILE *fd;
@@ -73,6 +75,8 @@ typedef struct
     bool write_error;
     bool transfer_cancelled;
     bool mode;
+
+    const SlimRomFs *slim; // set if a romfs.bin is being written to be smaller
 } ThreadSharedData;
 
 static void utilsScanPads(void)
@@ -119,20 +123,30 @@ static const char romfs_path[] = "sdmc:/atmosphere/contents/0100000000010000/rom
 static const char exefs_path[] = "sdmc:/atmosphere/contents/0100000000010000/exefs.nsp";
 static const char patch_path[] = "sdmc:/atmosphere/exefs_patches/odyssey_100_downgrade/3CA12DFAAF9C82DA064D1698DF79CDA1.ips";
 
-// Where the stored downgrade is at. Outside of the atmosphere folder so its not applied.
-static const char stash_romfs_path[] = "sdmc:/odyssey_downgrade/stored/romfs.bin";
-static const char stash_exefs_path[] = "sdmc:/odyssey_downgrade/stored/exefs.nsp";
-static const char stash_patch_path[] = "sdmc:/odyssey_downgrade/stored/3CA12DFAAF9C82DA064D1698DF79CDA1.ips";
-
-#define DOWNGRADE_FILE_COUNT (3)
-static const char *const active_paths[DOWNGRADE_FILE_COUNT] = { romfs_path, exefs_path, patch_path };
-static const char *const stash_paths[DOWNGRADE_FILE_COUNT]  = { stash_romfs_path, stash_exefs_path, stash_patch_path };
-static const char *const downgrade_file_names[DOWNGRADE_FILE_COUNT] = { "romfs.bin", "exefs.nsp", "patch" };
-
 static const u8 patch_data[] = {
-  0x49, 0x50, 0x53, 0x33, 0x32, 0x00, 0x53, 0x70, 0x44, 0x00, 0x04, 0x00,
-  0x60, 0xB8, 0x52, 0x00, 0x53, 0x70, 0x68, 0x00, 0x04, 0x06, 0x00, 0x00,
-  0x14, 0x45, 0x45, 0x4F, 0x46
+  0x49, 0x50, 0x53, 0x33, 0x32, // "IPS32"
+  0x00, 0x53, 0x70, 0x44, 0x00, 0x04, // code 0x536F44, 4 bytes
+  0x3F, 0xEA, 0x1A, 0x94,
+  0x00, 0x53, 0x70, 0x68, 0x00, 0x04, // code 0x536F68, 4 bytes
+  0x06, 0x00, 0x00, 0x14,
+  0x00, 0xBF, 0x19, 0x40, 0x00, 0x40, // code 0xBF1840, 64 bytes
+  0xC1, 0x00, 0x80, 0x52,
+  0xC2, 0xFF, 0x8F, 0x12,
+  0xE3, 0x03, 0x1F, 0xAA,
+  0x21, 0x05, 0x00, 0xD4,
+  0xF3, 0x03, 0x01, 0xAA,
+  0xE1, 0x00, 0x80, 0x52,
+  0xC2, 0xFF, 0x8F, 0x12,
+  0xE3, 0x03, 0x1F, 0xAA,
+  0x21, 0x05, 0x00, 0xD4,
+  0x60, 0x02, 0x01, 0xCB,
+  0x00, 0x00, 0x50, 0xD1,
+  0x00, 0xA8, 0x6B, 0x92,
+  0x09, 0x60, 0xB8, 0x52,
+  0x1F, 0x00, 0x09, 0xEB,
+  0x00, 0x30, 0x89, 0x9A,
+  0xC0, 0x03, 0x5F, 0xD6,
+  0x45, 0x45, 0x4F, 0x46 // "EEOF"
 };
 
 static const size_t patch_data_size = sizeof(patch_data);
@@ -141,8 +155,27 @@ static const size_t patch_data_size = sizeof(patch_data);
  * Removes a file from the SD card no matter how it was created:
  *  FAT32: big files are ConcatenationFiles (a directory with the archive bit set).
  *  exFAT / small files: regular files.
- * Returns 0 if the file is gone (or never existed), or the libnx result code otherwise.
  */
+static int write_patch(void)
+{
+    FsFileSystem *fs = utilsGetSdCardFileSystemObject();
+    int r = fsFsCreateFile(fs, patch_path + sdmc_prefix_length, patch_data_size, 0);
+    if (R_FAILED(r) && r != R_PATH_EXISTS) return r;
+
+    FsFile f;
+    r = fsFsOpenFile(fs, patch_path + sdmc_prefix_length, FsOpenMode_Write, &f);
+    if (R_FAILED(r)) return r;
+
+    // If an older patch is on the SD card may be smaller, so resize it first
+    r = fsFileSetSize(&f, patch_data_size);
+    if (R_FAILED(r)) { fsFileClose(&f); return r; }
+
+    r = fsFileWrite(&f, 0, patch_data, patch_data_size, FsWriteOption_Flush);
+    fsFileClose(&f);
+    utilsCommitSdCardFileSystemChanges();
+    return r;
+}
+
 static int remove_sd_file_any(const char *path)
 {
     FsFileSystem *fs = utilsGetSdCardFileSystemObject();
@@ -161,6 +194,348 @@ static int remove_sd_file_any(const char *path)
         r = 0; }
     utilsCommitSdCardFileSystemChanges();
     return r;
+}
+
+/*
+ * Atmosphere merges romfs.bin how game would normally use (base + installed update)
+ * So romfs.bin only needs the files the update changed or removed
+*/
+#define SLIM_BODY_OFFSET    (0x200)
+#define SLIM_FILE_ALIGNMENT (0x10)
+
+typedef struct
+{
+    u64 dst;    // offset inside of the new romfs.bin
+    u64 src;    // offset inside of the base game's romfs
+    u64 size;
+} SlimExtent;
+
+struct SlimRomFs
+{
+    RomFileSystemInformation header;
+    SlimExtent *extents;
+    u32 extent_count;
+    u8 *tables;
+    u64 tables_offset;
+    u64 tables_size;
+    u64 total_size;
+    u32 file_count;
+};
+
+typedef struct
+{
+    u64 offset;
+    u64 size;
+    u32 entry_offset;
+} SlimFile;
+
+static void slim_romfs_free(SlimRomFs *slim)
+{
+    free(slim->extents);
+    free(slim->tables);
+    memset(slim, 0, sizeof(*slim));
+}
+
+static u64 slim_file_entry_size(const RomFileSystemFileEntry *entry)
+{
+    return ALIGN_UP(sizeof(RomFileSystemFileEntry) + (u64)entry->name_length, ROMFS_TABLE_ENTRY_ALIGNMENT);
+}
+
+static int slim_file_compare(const void *a, const void *b)
+{
+    const SlimFile *f1 = (const SlimFile*)a, *f2 = (const SlimFile*)b;
+    if (f1->offset != f2->offset) return (f1->offset < f2->offset ? -1 : 1);
+    // Empty files can share an offset with the file that comes after them
+    if (f1->size != f2->size) return (f1->size < f2->size ? -1 : 1);
+    return (f1->entry_offset < f2->entry_offset ? -1 : (f1->entry_offset > f2->entry_offset));
+}
+
+// Same hash the romfs uses for its lookup tables.
+static u32 slim_name_hash(u32 parent_offset, const char *name, u32 name_length)
+{
+    u32 hash = parent_offset ^ 123456789;
+    for (u32 i = 0; i < name_length; i++) hash = ((hash >> 5) | (hash << 27)) ^ (u8)name[i];
+    return hash;
+}
+
+static u32 slim_bucket_count(u32 entries)
+{
+    if (entries < 3) return 3;
+    if (entries < 19) return (entries | 1);
+    while (!(entries % 2) || !(entries % 3) || !(entries % 5) || !(entries % 7) || !(entries % 11) || !(entries % 13) || !(entries % 17)) entries++;
+    return entries;
+}
+
+/*
+ * Returns true only if every byte of the updated romfs block comes from the exact same place in the base game.
+ * The update's indirect table tells where each block is stored, so no file data has to be read or compared.
+ */
+static bool slim_is_same_block(const BucketTreeContext *indirect, u64 patch_offset, u64 base_offset, u64 size)
+{
+    const BucketTreeTable *table = indirect->storage_table;
+    const u64 end = (patch_offset + size);
+    u32 lo = 0, hi = indirect->entry_set_count;
+
+    if (!hi || patch_offset < indirect->start_offset || end > indirect->end_offset) return false;
+    while ((hi - lo) > 1)
+    {
+        u32 mid = lo + ((hi - lo) / 2);
+        if (table->entry_nodes[mid].indirect_entries[0].virtual_offset <= patch_offset) lo = mid; else hi = mid;
+    }
+
+    u64 cur = patch_offset;
+    for (u32 n = lo; n < indirect->entry_set_count && cur < end; n++)
+    {
+        const BucketTreeEntryNode *node = &(table->entry_nodes[n]);
+        for (u32 i = 0; i < node->header.count && cur < end; i++)
+        {
+            const BucketTreeIndirectStorageEntry *entry = &(node->indirect_entries[i]);
+            u64 entry_end = ((i + 1) < node->header.count ? node->indirect_entries[i + 1].virtual_offset : node->header.offset);
+            if (entry_end <= cur) continue;
+            if (entry->virtual_offset > cur || entry->storage_index != BucketTreeIndirectStorageIndex_Original) return false;
+            if ((entry->physical_offset + (cur - entry->virtual_offset)) != (base_offset + (cur - patch_offset))) return false;
+            cur = entry_end;
+        }
+    }
+    return (cur >= end);
+}
+
+// Returns true if the installed update doesn't have the same copy of this file.
+static bool slim_is_file_needed(const RomFileSystemContext *base, const RomFileSystemContext *patched, const RomFileSystemFileEntry *entry, const char *path)
+{
+    const RomFileSystemFileEntry *new_entry = romfsGetFileEntryByPath(patched, path);
+    if (!new_entry || new_entry->size != entry->size) return true;
+    if (!entry->size) return false;
+
+    return !slim_is_same_block(patched->storage_ctx[1].indirect_storage, patched->offset + patched->body_offset + new_entry->offset, \
+                               base->offset + base->body_offset + entry->offset, entry->size);
+}
+
+// 'base' is the romfs of the base game, 'patched' is the same romfs with the installed update on top.
+static bool slim_romfs_build(SlimRomFs *out, const RomFileSystemContext *base, const RomFileSystemContext *patched)
+{
+    bool success = false;
+    SlimFile *files = NULL;
+    u32 *new_offsets = NULL;
+    char *path = NULL;
+    u32 entry_count = 0, file_count = 0;
+
+    memset(out, 0, sizeof(*out));
+
+    // This checks only the plain updates
+    const NcaStorageContext *patch_storage = &(patched->storage_ctx[1]);
+    if (!patched->is_patch || patch_storage->base_storage_type != NcaStorageBaseStorageType_Indirect || !patch_storage->indirect_storage || \
+        patch_storage->indirect_storage->node_size != BKTR_NODE_SIZE || base->storage_ctx[0].base_storage_type != NcaStorageBaseStorageType_Regular || \
+        base->header.cur_format.header_size != ROMFS_HEADER_SIZE) return false;
+
+    for (u64 pos = 0; pos < base->file_table_size; entry_count++)
+    {
+        const RomFileSystemFileEntry *entry = romfsGetFileEntryByOffset(base, pos);
+        if (!entry) return false;
+        pos += slim_file_entry_size(entry);
+        if (pos > base->file_table_size) return false;
+    }
+
+    files = calloc(entry_count, sizeof(SlimFile));
+    new_offsets = malloc(base->file_table_size);
+    path = malloc(FS_MAX_PATH);
+    if (!files || !new_offsets || !path) goto end;
+    memset(new_offsets, 0xFF, base->file_table_size);
+
+    u64 file_table_size = 0;
+    for (u64 pos = 0; pos < base->file_table_size;)
+    {
+        const RomFileSystemFileEntry *entry = romfsGetFileEntryByOffset(base, pos);
+
+        if (!romfsGeneratePathFromFileEntry(base, entry, path, FS_MAX_PATH, RomFileSystemPathIllegalCharReplaceType_None)) goto end;
+
+        if (slim_is_file_needed(base, patched, entry, path))
+        {
+            files[file_count++] = (SlimFile){ .offset = entry->offset, .size = entry->size, .entry_offset = (u32)pos };
+            new_offsets[pos / 4] = (u32)file_table_size;
+            file_table_size += slim_file_entry_size(entry);
+        }
+
+        pos += slim_file_entry_size(entry);
+    }
+
+    if (!file_count) goto end;
+
+    qsort(files, file_count, sizeof(SlimFile), slim_file_compare);
+
+    // Directories are kept as they are, so their lookup table stays valid.
+    const u32 bucket_count = slim_bucket_count(file_count);
+    const u64 file_bucket_size = (bucket_count * sizeof(u32));
+    out->tables_size = (base->dir_bucket_size + base->dir_table_size + file_bucket_size + file_table_size);
+    out->tables = calloc(1, out->tables_size);
+    out->extents = calloc(file_count, sizeof(SlimExtent));
+    if (!out->tables || !out->extents) goto end;
+    u8 *dir_table = (out->tables + base->dir_bucket_size);
+    u32 *file_bucket = (u32*)(dir_table + base->dir_table_size);
+    u8 *file_table = ((u8*)file_bucket + file_bucket_size);
+    memcpy(out->tables, base->dir_bucket, base->dir_bucket_size);
+    memcpy(dir_table, base->dir_table, base->dir_table_size);
+    memset(file_bucket, 0xFF, file_bucket_size);
+
+    // Place the file data and create the file entries
+    u64 body_size = 0;
+    for (u32 i = 0; i < file_count; i++)
+    {
+        const RomFileSystemFileEntry *entry = romfsGetFileEntryByOffset(base, files[i].entry_offset);
+        const u32 new_offset = new_offsets[files[i].entry_offset / 4];
+        RomFileSystemFileEntry *new_entry = (RomFileSystemFileEntry*)(file_table + new_offset);
+
+        body_size = ALIGN_UP(body_size, SLIM_FILE_ALIGNMENT);
+
+        memcpy(new_entry, entry, sizeof(RomFileSystemFileEntry) + entry->name_length);
+        new_entry->offset = body_size;
+
+        u32 *bucket = &(file_bucket[slim_name_hash(entry->parent_offset, entry->name, entry->name_length) % bucket_count]);
+        new_entry->bucket_offset = *bucket;
+        *bucket = new_offset;
+
+        if (entry->size)
+        {
+            SlimExtent cur = { .dst = SLIM_BODY_OFFSET + body_size, .src = base->body_offset + entry->offset, .size = entry->size };
+            SlimExtent *prev = (out->extent_count ? &(out->extents[out->extent_count - 1]) : NULL);
+
+            // Files that were next to each other in the game are read in one go
+            if (prev && (cur.src - prev->src) == (cur.dst - prev->dst)) {
+                prev->size = (cur.dst + cur.size - prev->dst);
+            } else {
+                out->extents[out->extent_count++] = cur;
+            }
+        }
+
+        body_size += entry->size;
+    }
+
+    // Relink the list of files inside of each directory
+    for (u64 pos = 0; pos < base->dir_table_size;)
+    {
+        RomFileSystemDirectoryEntry *dir = (RomFileSystemDirectoryEntry*)(dir_table + pos);
+        u32 old_offset = dir->file_offset;
+        u32 *link = &(dir->file_offset);
+
+        while (old_offset != ROMFS_VOID_ENTRY)
+        {
+            const RomFileSystemFileEntry *entry = romfsGetFileEntryByOffset(base, old_offset);
+            if (!entry) goto end;
+
+            const u32 new_offset = new_offsets[old_offset / 4];
+            if (new_offset != ROMFS_VOID_ENTRY)
+            {
+                *link = new_offset;
+                link = &(((RomFileSystemFileEntry*)(file_table + new_offset))->next_offset);
+            }
+            old_offset = entry->next_offset;
+        }
+        *link = ROMFS_VOID_ENTRY;
+
+        pos += ALIGN_UP(sizeof(RomFileSystemDirectoryEntry) + (u64)dir->name_length, ROMFS_TABLE_ENTRY_ALIGNMENT);
+    }
+
+    out->tables_offset = ALIGN_UP(SLIM_BODY_OFFSET + body_size, SLIM_FILE_ALIGNMENT);
+    out->total_size = (out->tables_offset + out->tables_size);
+    out->file_count = file_count;
+    out->header.header_size = ROMFS_HEADER_SIZE;
+    out->header.directory_bucket_offset = out->tables_offset;
+    out->header.directory_bucket_size = base->dir_bucket_size;
+    out->header.directory_entry_offset = (out->header.directory_bucket_offset + base->dir_bucket_size);
+    out->header.directory_entry_size = base->dir_table_size;
+    out->header.file_bucket_offset = (out->header.directory_entry_offset + base->dir_table_size);
+    out->header.file_bucket_size = file_bucket_size;
+    out->header.file_entry_offset = (out->header.file_bucket_offset + file_bucket_size);
+    out->header.file_entry_size = file_table_size;
+    out->header.body_offset = SLIM_BODY_OFFSET;
+    success = true;
+
+end:
+    free(files);
+    free(new_offsets);
+    free(path);
+    if (!success) slim_romfs_free(out);
+
+    return success;
+}
+
+// Copies the part of [src_offset, src_offset + src_size) that is inside of the requested block.
+static void slim_copy_overlap(u8 *buf, u64 offset, u64 size, const void *src, u64 src_offset, u64 src_size)
+{
+    u64 start = (offset > src_offset ? offset : src_offset);
+    u64 end = ((offset + size) < (src_offset + src_size) ? (offset + size) : (src_offset + src_size));
+    if (start < end) memcpy(buf + (start - offset), (const u8*)src + (start - src_offset), end - start);
+}
+
+// Reads a block of the slim romfs.bin as if it already existed.
+static bool slim_romfs_read(const SlimRomFs *slim, NcaFsSectionContext *section_ctx, u64 romfs_offset, u8 *buf, u64 size, u64 offset)
+{
+    memset(buf, 0, size);
+    slim_copy_overlap(buf, offset, size, &(slim->header), 0, sizeof(slim->header));
+    slim_copy_overlap(buf, offset, size, slim->tables, slim->tables_offset, slim->tables_size);
+
+    for (u32 i = 0; i < slim->extent_count; i++)
+    {
+        const SlimExtent *ext = &(slim->extents[i]);
+        if ((ext->dst + ext->size) <= offset) continue;
+        if (ext->dst >= (offset + size)) break;
+
+        u64 start = (offset > ext->dst ? offset : ext->dst);
+        u64 end = ((offset + size) < (ext->dst + ext->size) ? (offset + size) : (ext->dst + ext->size));
+        if (!ncaReadFsSection(section_ctx, buf + (start - offset), end - start, romfs_offset + ext->src + (start - ext->dst))) return false;
+    }
+
+    return true;
+}
+
+// Newest installed update, which is the one the console uses.
+static TitleInfo *get_newest_patch(TitleInfo *patch_info)
+{
+    TitleInfo *newest = patch_info;
+    if (!patch_info) return NULL;
+    for (TitleInfo *cur = patch_info->previous; cur; cur = cur->previous) if (cur->version.value > newest->version.value) newest = cur;
+    for (TitleInfo *cur = patch_info->next; cur; cur = cur->next) if (cur->version.value > newest->version.value) newest = cur;
+
+    return newest;
+}
+
+// Prepares to make a smaller romfs.bin. If this fails then the full romfs.bin is used instead as a backup.
+static bool prepare_slim_romfs(SlimRomFs *slim, const RomFileSystemContext *base_romfs_ctx, NcaContext *base_nca_ctx, TitleInfo *patch_info, u8 program_id_offset)
+{
+    bool success = false;
+    NcaContext *patch_nca_ctx = NULL;
+    RomFileSystemContext patched_romfs_ctx = {0};
+
+    patch_info = get_newest_patch(patch_info);
+    if (!patch_info)
+    {
+        consolePrint("no update installed\n");
+        return false;
+    }
+
+    consolePrint("comparing with the installed update...\n");
+
+    patch_nca_ctx = calloc(1, sizeof(NcaContext));
+    if (!patch_nca_ctx) goto end;
+
+    if (!ncaInitializeContext(
+      patch_nca_ctx,
+      patch_info->storage_id,
+      (patch_info->storage_id == NcmStorageId_GameCard ? HashFileSystemPartitionType_Secure : 0),
+      &(patch_info->meta_key),
+      titleGetContentInfoByTypeAndIdOffset(patch_info, NcmContentType_Program, program_id_offset),
+      NULL
+    )) goto end;
+
+    if (!romfsInitializeContext(&patched_romfs_ctx, &(base_nca_ctx->fs_ctx[1]), &(patch_nca_ctx->fs_ctx[1]))) goto end;
+
+    success = slim_romfs_build(slim, base_romfs_ctx, &patched_romfs_ctx);
+
+end:
+    romfsFreeContext(&patched_romfs_ctx);
+    free(patch_nca_ctx);
+
+    return success;
 }
 
 static void read_thread_func(void *arg)
@@ -184,7 +559,7 @@ static void read_thread_func(void *arg)
 
     path = shared_data->mode ? exefs_path : romfs_path;
 
-    // Use the same approach as nxdumptool to only use the ConcatenationFile if the file is bigger than the FAT32 limit
+    // Use the ConcatenationFile if the file is bigger than the FAT32 limit
     // exFAT the file system driver doesn't need it, and on FAT32 it is required
     if (shared_data->total_size > FAT32_FILESIZE_LIMIT)
     {
@@ -194,6 +569,8 @@ static void read_thread_func(void *arg)
         if (!utilsCreateConcatenationFile(path))
         {
             consolePrint("create concatenation file failed\n");
+            consolePrint(BOLDYELLOW "If this problem keeps persisting\n" RESET);
+            consolePrint(BOLDYELLOW "Use Fix Archive Bit in Hekate and try again\n" RESET);
             shared_data->read_error = true;
             condvarWakeAll(&g_writeCondvar);
             goto cleanup;
@@ -228,7 +605,11 @@ static void read_thread_func(void *arg)
         }
 
         // Read current file
-        shared_data->read_error = !ncaReadFsSection(shared_data->section_ctx, buf, blksize, offset + shared_data->total_offset);
+        if (shared_data->slim) {
+            shared_data->read_error = !slim_romfs_read(shared_data->slim, shared_data->section_ctx, shared_data->total_offset, buf, blksize, offset);
+        } else {
+            shared_data->read_error = !ncaReadFsSection(shared_data->section_ctx, buf, blksize, offset + shared_data->total_offset);
+        }
         if (shared_data->read_error)
         {
             condvarWakeAll(&g_writeCondvar);
@@ -309,6 +690,12 @@ u8 get_program_id_offset(TitleInfo *info, u32 program_count)
     return 0;
 }
 
+// Prints a size in both MB and GB
+static void print_size(const char *label, u64 size)
+{
+    consolePrint("%s: %.1f MB (%.2f GB)\n", label, (double)size / (1ULL << 20), (double)size / (1ULL << 30));
+}
+
 static bool check_sd_space(u64 required_size) {
 
     FsFileSystem *fs = utilsGetSdCardFileSystemObject();
@@ -321,14 +708,13 @@ static bool check_sd_space(u64 required_size) {
         return false;
     }
 
-    double required_gb = (double)required_size / (1024.0 * 1024.0 * 1024.0);
-    double free_gb = (double)free_space / (1024.0 * 1024.0 * 1024.0);
+    if (free_space < 0) free_space = 0;
 
-    if (free_space < (s64)required_size)
+    if ((u64)free_space < required_size)
     {
         consolePrint(BOLDYELLOW "not enough space on SD card\n" RESET);
-        consolePrint("required: %.2f GB\n", required_gb);
-        consolePrint("available: %.2f GB\n", free_gb);
+        print_size("required", required_size);
+        print_size("available", (u64)free_space);
         return false;
     }
     return true;
@@ -367,9 +753,9 @@ static void print_progress_bar(u8 percent) {
     consolePrint("\r[%s] %3u%%", bar, percent);
 }
 
-// SHA-256 of the ExeFS stored inside the game itself (gamecard or installed digital copy).
-// It reads the ExeFS section straight out of the Program NCA, the same bytes the downgrader
-// dumps, but it never touches the exefs.nsp on the SD card. Not cancellable on purpose.
+// The SHA-256 of the exefs is stored inside the game itself (gamecard or digital copy).
+// It reads the exefs section straight out of the Program NCA, the same bytes the downgrader
+// dumps, but it never touches the exefs.nsp on the SD card.
 #define HASH_BLOCK_SIZE (0x100000)
 
 static bool calculate_sha256(char *output, bool show_progress)
@@ -450,24 +836,33 @@ static const char *find_known_hash(const char *hash)
     return NULL;
 }
 
-//refreshes g_exefsHash for the main menu (hash of the game's own exefs, not the SD file)
+//refreshes g_exefsHash for the main menu
 static void update_exefs_hash(void) {
     g_exefsHash[0] = '\0';
     if (!calculate_sha256(g_exefsHash, false)) g_exefsHash[0] = '\0';
 }
 
-static void verify_exefs_after_apply(void) {
+static void verify_exefs(void) {
 
     char hash[SHA256_HASH_SIZE * 2 + 1] = {0};
+    //check gamecard use
+    TitleUserApplicationData app_data = {0};
+    bool is_gamecard = (titleGetUserApplicationData(0x0100000000010000ull, &app_data) && app_data.app_info && app_data.app_info->storage_id == NcmStorageId_GameCard);
+    titleFreeUserApplicationData(&app_data);
+
     consolePrint("Verifying game exefs\n");
 
     if (calculate_sha256(hash, true)) {
 
-        consolePrint(" game exefs\n");
-        consolePrint("hash:%s\n", hash);
+        consolePrint("Your game's exefs\n");
+        consolePrint("hash: %s\n", hash);
         const char *label = find_known_hash(hash);
         if (label) {
         consolePrint(BOLDCYAN "Matches: %s\n" RESET, label);
+
+        if(is_gamecard)
+        consolePrint(BOLDYELLOW "If odyssey doesn't launch, reinsert your gamecard.\n" RESET);
+
         }
         else {
         consolePrint(BOLDGREEN "UNIQUE HASH FOUND! \n" RESET);
@@ -491,6 +886,9 @@ bool do_add_downgrade(DumpMode dump_mode) {
     u8 *buf = NULL;
 
     NcaContext *base_nca_ctx = NULL;
+    RomFileSystemContext romfs_ctx = {0};
+    PartitionFileSystemContext exefs_ctx = {0};
+    SlimRomFs slim = {0};
 
     ThreadSharedData shared_data = {0};
     Thread read_thread = {0}, write_thread = {0};
@@ -573,7 +971,6 @@ bool do_add_downgrade(DumpMode dump_mode) {
         goto cleanup;
     }
 
-    RomFileSystemContext romfs_ctx = {0};
     if (!romfsInitializeContext(&romfs_ctx, &(base_nca_ctx->fs_ctx[1]), NULL))
     {
         consolePrint("romfs initialize ctx failed\n");
@@ -581,7 +978,6 @@ bool do_add_downgrade(DumpMode dump_mode) {
     }
     consolePrint("romfs initialize ctx succeeded\n");
 
-    PartitionFileSystemContext exefs_ctx = {0};
     if (!pfsInitializeContext(&exefs_ctx, &(base_nca_ctx->fs_ctx[0])))
     {
         consolePrint("exefs initialize ctx failed\n");
@@ -589,10 +985,24 @@ bool do_add_downgrade(DumpMode dump_mode) {
     }
     consolePrint("exefs initialize ctx succeeded\n");
 
+    bool use_slim = false;
+    u64 romfs_size = romfs_ctx.size;
+
+    if (dump_mode != DUMP_EXEFS)
+    {
+        use_slim = prepare_slim_romfs(&slim, &romfs_ctx, base_nca_ctx, user_app_data.patch_info, program_id_offset);
+        if (use_slim)
+        {
+            romfs_size = slim.total_size;
+        } else {
+            consolePrint(BOLDRED "can't make a smaller romfs.bin, using the full one\n" RESET);
+        }
+    }
+
     u64 required_space = 0;
 
     if (dump_mode != DUMP_EXEFS)
-    required_space += romfs_ctx.size;
+    required_space += romfs_size;
 
     if (dump_mode != DUMP_ROMFS)
     required_space += exefs_ctx.size;
@@ -613,8 +1023,9 @@ bool do_add_downgrade(DumpMode dump_mode) {
     else{
     shared_data.section_ctx = &(base_nca_ctx->fs_ctx[1]);
     shared_data.total_offset = romfs_ctx.offset;
-    shared_data.total_size = romfs_ctx.size;
+    shared_data.total_size = romfs_size;
     shared_data.mode = false;
+    shared_data.slim = (use_slim ? &slim : NULL);
     }
 
     shared_data.data = buf;
@@ -627,6 +1038,8 @@ bool do_add_downgrade(DumpMode dump_mode) {
 
     if (!utilsCreateConcatenationFile(output_path)) {
         consolePrint("create concatenation file failed\n");
+        consolePrint(BOLDYELLOW "If this problem keeps persisting\n" RESET);
+        consolePrint(BOLDYELLOW "Use Fix Archive Bit in Hekate and try again\n" RESET);
         goto cleanup;
     }
 
@@ -728,18 +1141,18 @@ dump_start:
         shared_data.total_offset = exefs_ctx.offset;
         shared_data.total_size = exefs_ctx.size;
         shared_data.mode = true;
+        shared_data.slim = NULL;
 
         shared_data.data = buf;
         shared_data.data_size = 0;
         shared_data.data_written = 0;
         goto dump_start;
     }
-
-    if(user_app_data.app_info->storage_id == NcmStorageId_GameCard) {
-       consolePrint(BOLDYELLOW "if odyssey doesn't launch, reinsert your gamecard.\n" RESET);
-    }
     success = true;
 cleanup:
+    slim_romfs_free(&slim);
+    romfsFreeContext(&romfs_ctx);
+    pfsFreeContext(&exefs_ctx);
     if (base_nca_ctx) free(base_nca_ctx);
 
     titleFreeUserApplicationData(&user_app_data);
@@ -753,30 +1166,8 @@ cleanup:
 
 void do_add_patch() {
     consoleClear();
-    FsFileSystem* fs = utilsGetSdCardFileSystemObject();
-
-    /* May error if file already exists, this is ok. */
-    int r = fsFsCreateFile(fs, patch_path + sdmc_prefix_length, patch_data_size, 0);
-    if(R_FAILED(r) && r != R_PATH_EXISTS) {
-        consolePrint("failed to write patch (%x)\n", r);
-        return;
-    }
-
-    FsFile f;
-    r = fsFsOpenFile(fs, patch_path + sdmc_prefix_length, FsOpenMode_Write, &f);
-    if(R_FAILED(r)) {
-        consolePrint("failed to write patch (%x)\n", r);
-        return;
-    }
-
-    r = fsFileWrite(&f, 0, patch_data, patch_data_size, FsWriteOption_Flush);
-    if(R_FAILED(r)) {
-        consolePrint("failed to write patch (%x)\n", r);
-        fsFileClose(&f);
-        return;
-    }
-    fsFileClose(&f);
-    utilsCommitSdCardFileSystemChanges();
+    int r = write_patch();
+    if (R_FAILED(r)) consolePrint("failed to write patch (%x)\n", r);
 }
     // Combine downgrade & patch into one action
 void do_add_downgrade_patch() {
@@ -793,7 +1184,7 @@ void do_add_downgrade_patch() {
 
     consoleClear();
     consolePrint(BOLDGREEN "downgrade and patch have been added\n" RESET);
-    verify_exefs_after_apply();
+    verify_exefs();
     consolePrint("press any button to exit\n");
     utilsWaitForButtonPress(0);
 }
@@ -839,106 +1230,6 @@ void do_remove_downgrade_patch() {
     utilsWaitForButtonPress(0);
 }
 
-static bool all_files_exist(const char *const *paths)
-{
-    for (u32 i = 0; i < DOWNGRADE_FILE_COUNT; i++) {
-        if (!utilsCheckIfFileExists(paths[i])) return false; }
-    return true;
-}
-
-/*
- * Renames (moves) a file on the SD card. So it's instant even for
- * FAT32 or exFAT. So if renaming a file fails, try renaming it as a directory, which
- * keeps the archive bit.
- */
-static int rename_sd_file_any(const char *src, const char *dst)
-{
-    FsFileSystem *fs = utilsGetSdCardFileSystemObject();
-
-    int r = fsFsRenameFile(fs, src + sdmc_prefix_length, dst + sdmc_prefix_length);
-    if (R_FAILED(r)) {
-        int r2 = fsFsRenameDirectory(fs, src + sdmc_prefix_length, dst + sdmc_prefix_length);
-        if (R_SUCCEEDED(r2)) r = 0;
-    }
-    return r;
-}
-
-// Basically: to_stash = true: (disabled). false: (re-enable).
-static void move_downgrade(bool to_stash)
-{
-    consoleClear();
-
-    const char *const *src = to_stash ? active_paths : stash_paths;
-    const char *const *dst = to_stash ? stash_paths : active_paths;
-    int r = 0;
-
-    if (!all_files_exist(src))
-    {
-        consolePrint(BOLDRED "The downgrade is already stored or there's nothing to store.\n" RESET);
-        goto end;
-    }
-
-    if (!to_stash && all_files_exist(dst))
-    {
-        consolePrint(BOLDYELLOW "The downgrade is already applied. Remove or disable it first.\n" RESET);
-        goto end;
-    }
-
-    // Clear anything already at the destination (leftovers of the downgrade).
-    for (u32 i = 0; i < DOWNGRADE_FILE_COUNT; i++)
-    {
-        utilsCreateDirectoryTree(dst[i], false);
-
-        if (!utilsCheckIfFileExists(dst[i])) continue;
-        r = remove_sd_file_any(dst[i]);
-        if (R_FAILED(r))
-        {
-            consolePrint(BOLDRED "failed to clear old %s (%x)\n" RESET, downgrade_file_names[i], r);
-            goto end;
-        }
-    }
-
-    consolePrint("%s...\n", to_stash ? "disabling downgrade" : "re-enabling downgrade");
-
-    for (u32 moved = 0; moved < DOWNGRADE_FILE_COUNT; moved++)
-    {
-        r = rename_sd_file_any(src[moved], dst[moved]);
-        if (R_SUCCEEDED(r)) continue;
-
-        consolePrint(BOLDRED "failed to move %s (%x)\n" RESET, downgrade_file_names[moved], r);
-
-        // Put back what was already moved so nothing is left half applied.
-        while (moved--)
-        {
-            int rb = rename_sd_file_any(dst[moved], src[moved]);
-            if (R_FAILED(rb)) consolePrint(BOLDRED "failed to move %s back (%x)\n" RESET, downgrade_file_names[moved], rb);
-        }
-
-        utilsCommitSdCardFileSystemChanges();
-        goto end;
-    }
-
-    utilsCommitSdCardFileSystemChanges();
-
-    if (to_stash) {
-        consolePrint(BOLDYELLOW "The downgrade is stored, files are kept in sdmc:/odyssey_downgrade/stored\n" RESET);
-    } else {
-        consolePrint(BOLDGREEN "The downgrade is re-enabled\n" RESET);
-    }
-
-end:
-    consolePrint("press any button to exit\n");
-    utilsWaitForButtonPress(0);
-}
-
-void do_store_downgrade() {
-    move_downgrade(true);
-}
-
-void do_reapply_downgrade() {
-    move_downgrade(false);
-}
-
 //removes all downgrade files whether stored or appiled
 void do_remove_all_files() {
     consoleClear();
@@ -946,17 +1237,6 @@ void do_remove_all_files() {
 
     do_remove_downgrade();
     do_remove_patch();
-
-    // stored downgrade
-    for (u32 i = 0; i < DOWNGRADE_FILE_COUNT; i++)
-    {
-        int r = remove_sd_file_any(stash_paths[i]);
-        if (R_FAILED(r))
-        {
-            consolePrint(RED "failed to delete stored %s (%x)\n" RESET, downgrade_file_names[i], r);
-            ok = false;
-        }
-    }
 
     if (ok) consolePrint("downgrade removed\n");
     consolePrint("press any button to exit\n");
@@ -967,7 +1247,6 @@ typedef enum _status_t {
     STATUS_NONE         = 0,
     STATUS_DOWNGRADE    = 1 << 0,
     STATUS_PATCH        = 1 << 1,
-    STATUS_STORED       = 1 << 2,
 } status_t;
 
 
@@ -980,12 +1259,7 @@ static status_t get_status() {
     utilsCheckIfFileExists(patch_path))
     {
         status |= STATUS_DOWNGRADE;
-    }
-
-    // checks if a disabled downgrade is being kept
-    if (all_files_exist(stash_paths))
-    {
-        status |= STATUS_STORED;
+        write_patch();
     }
 
     // refresh the exefs.nsp hash
@@ -994,32 +1268,17 @@ static status_t get_status() {
     return status;
 }
 
-typedef struct {
-    const char *name;
-    void (*func)(void);
-} MenuItem;
+    #define MENU_COUNT (2)
 
-#define MENU_COUNT (3)
+    static const char *const menu_names[MENU_COUNT] = {
+    "Apply downgrade",
+    "Remove downgrade",
+    };
 
-/*  Menu system depending what is on the SD card
- *  1. Apply downgrade    -> "Re-enables a stored downgrade" if one is stored then it gets applied
- *  2. Store downgrade    -> Moves the applied downgrade to sdmc:/odyssey_downgrade/stored
- *  3. Remove downgrade   -> Remove all files whether it be stored or in the atmosphere directory
- */
-static void build_menu(status_t status, MenuItem *menu)
-{
-    bool applied = (status & STATUS_DOWNGRADE);
-    bool stored = (status & STATUS_STORED);
-
-    if (!applied && stored) {
-        menu[0] = (MenuItem){ "Re-enable stored downgrade", do_reapply_downgrade };
-    } else {
-        menu[0] = (MenuItem){ "Apply downgrade", do_add_downgrade_patch };
-    }
-
-    menu[1] = (MenuItem){ "Store downgrade", do_store_downgrade };
-    menu[2] = (MenuItem){ "Remove downgrade", do_remove_all_files };
-}
+static void (*const menu_funcs[MENU_COUNT])(void) = {
+    do_add_downgrade_patch,
+    do_remove_downgrade_patch,
+    };
 
 int main(int argc, char *argv[])
 {
@@ -1046,21 +1305,16 @@ int main(int argc, char *argv[])
     bool applet_status;
     int selected_idx = 0;
 
-    MenuItem menu[MENU_COUNT];
-
     status_t status = get_status();
 
     while((applet_status = appletMainLoop()))
     {
-        // rebuilt every loop so the rows change right after applying / disabling / removing
-        build_menu(status, menu);
-
         consoleClear();
         printf("odyssey downgrade\npress + to exit.\n\n");
 
         for(u32 i = 0; i < MENU_COUNT; i++)
         {
-            printf("%s%s\n", i == selected_idx ? " -> " : "    ", menu[i].name);
+            printf("%s%s\n", i == selected_idx ? " -> " : "    ", menu_names[i]);
         }
         printf("\n");
 
@@ -1069,13 +1323,10 @@ int main(int argc, char *argv[])
         } else {
             printf(BOLDRED "Downgrade is not added.\n" RESET);
         }
-        if (status & STATUS_STORED) {
-            printf(BOLDYELLOW "The downgrade is stored, it can be re-enabled.\n" RESET);
-        }
         if (g_exefsHash[0])
         {
             const char *label = find_known_hash(g_exefsHash);
-            printf("game exefs sha256:\n%s\n", g_exefsHash);
+            printf("Your hash: \n%s\n", g_exefsHash);
             if (label) printf(BOLDCYAN "Matches: %s\n" RESET, label);
             else printf(BOLDYELLOW "Unique hash\n" RESET);
         }
@@ -1094,7 +1345,7 @@ int main(int argc, char *argv[])
 
         if (btn_down & HidNpadButton_A)
         {
-            menu[selected_idx].func();
+            menu_funcs[selected_idx]();
             status = get_status();
             continue;
 
