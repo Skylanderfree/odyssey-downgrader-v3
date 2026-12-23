@@ -14,9 +14,11 @@ coming around finishing it back in 2022.
 - Added exFAT support with the downgrader
 - Calculate the exefs.nsp checksums and checks to see if it matches existing ones.
 
-### Additions to Downgrader 
+### Additions to the Downgrader
+- Making the `romfs.bin` smaller in size
+- Rewriting the `.ips` code so that its more optimized.
 - Runs checksums of `exefs.nsp` to see if there are any matches if not then print text that the hash is unique.
-- Allowing the user to "store" the downgrader somewhere else instead of deleting it.
+- ~~Allowing the user to "store" the downgrader somewhere else instead of deleting it.~~
 
 ### Credits
 - [Istador](https://github.com/Istador) for publishing the downgrader.
